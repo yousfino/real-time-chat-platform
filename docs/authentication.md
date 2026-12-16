@@ -1,0 +1,5 @@
+# Sprint 2 deployment
+Before merging, run the complete SQL migration in Supabase SQL Editor (once, on the intended project). This creates the profiles table and restrictive RLS policies. No service-role key is required. Profiles are created on first save, not automatically at registration.
+Keep email confirmation enabled. Supabase's built-in email service may restrict recipients to project team members and has rate limits; use a permitted test account or configure your own SMTP separately.
+After CI passes and the PR is merged, redeploy both Render services. Existing public Supabase URL and publishable key variables must be present. Verify registration, email confirmation, sign-in, profile save, refresh, authenticated WebSocket, sign-out. Verify /api/me without credentials returns 401. Test RLS with two separate accounts; neither can read or modify the other's profile.
+The backend verifies tokens through Supabase Auth over HTTPS. Socket authentication is performed on connection; no chat events exist yet. Before adding messaging, enforce authorization and token expiry on protected socket actions.
