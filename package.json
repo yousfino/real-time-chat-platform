@@ -1,0 +1,21 @@
+{
+  "name": "real-time-chat-platform",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "npm@10.9.2",
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:api": "npm run dev -w @chat/api",
+    "dev:web": "npm run dev -w @chat/web",
+    "build": "npm run build -w @chat/api && npm run build -w @chat/web",
+    "typecheck": "npm run typecheck -w @chat/api && npm run typecheck -w @chat/web",
+    "test": "npm run test -w @chat/api",
+    "lint": "npm run lint -w @chat/api && npm run lint -w @chat/web",
+    "check": "npm run typecheck && npm run test && npm run lint && npm run build"
+  },
+  "engines": {
+    "node": ">=22 <25"
+  }
+}
