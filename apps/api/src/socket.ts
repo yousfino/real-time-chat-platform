@@ -133,7 +133,7 @@ export function attachSockets(server: HttpServer, origin: string, verify: Verify
       try{
         const identity=await verify(token);
         if(!identity||identity.id!==userId||Date.now()>=expiration){ack({ok:false,error:'Session expired'});socket.disconnect(true);return;}
-        if(!await permit('create-group',ack))return;
+        if(!await permit('create-group',value=>ack(value)))return;
         const result=await group.create(token,input.data);
         if(!result.member_ids.includes(userId))throw new Error('Unexpected group response');
         io.to(result.member_ids.map(userRoom)).emit('chat:changed');
@@ -151,7 +151,7 @@ export function attachSockets(server: HttpServer, origin: string, verify: Verify
       try {
         const identity = await verify(token);
         if (!identity || identity.id !== userId || Date.now() >= expiration) { ack({ok: false, error: 'Session expired'}); socket.disconnect(true); return; }
-        if(!await permit('send',ack))return;
+        if(!await permit('send',value=>ack(value)))return;
         if(input.data.kind==='group'){
           if(!group)throw new Error('Group unavailable');
           const result=await group.send(token,input.data);
