@@ -42,3 +42,4 @@ jobs:
             docker exec -i "$DB_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -d postgres < "$migration"
           done
           docker exec -i "$DB_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -d postgres < supabase/tests/private_messages.sql
+          docker exec -i "$DB_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -d postgres < supabase/tests/presence_receipts.sql

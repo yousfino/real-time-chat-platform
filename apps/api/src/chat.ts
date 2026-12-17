@@ -29,3 +29,31 @@ export function createPersistence(url: string, key: string): PersistMessage {
   };
 }
 export function userRoom(id: string) { return 'user:' + id; }
+
+export const watchInput = z.object({chatId:z.string().uuid().nullable()}).strict();
+export const typingInput = z.object({chatId:z.string().uuid(),active:z.boolean()}).strict();
+export const receiptInput = z.object({
+  chatId:z.string().uuid(), messageIds:z.array(z.string().uuid()).min(1).max(50), read:z.boolean()
+}).strict();
+export type ReceiptInput = z.infer<typeof receiptInput>;
+export type ChatActivity = {
+  peer: (token:string,chatId:string)=>Promise<string>;
+  receipt: (token:string,input:ReceiptInput)=>Promise<{peer_id:string;changed_ids:string[]}>;
+};
+
+export function createActivity(url:string,key:string):ChatActivity {
+  async function rpc(token:string,name:string,body:object):Promise<unknown> {
+    if (!url || !key) throw new Error('Missing database configuration');
+    const response=await fetch(new URL('/rest/v1/rpc/'+name,url),{
+      method:'POST',headers:{apikey:key,Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(10000)
+    });
+    if (!response.ok) throw new Error('Activity operation rejected');
+    return response.json();
+  }
+  return {
+    peer:async(token,chatId)=>z.string().uuid().parse(await rpc(token,'get_direct_chat_peer',{chat_id:chatId})),
+    receipt:async(token,input)=>z.object({peer_id:z.string().uuid(),changed_ids:z.array(z.string().uuid()).max(50)})
+      .parse(await rpc(token,'mark_direct_messages',{chat_id:input.chatId,message_ids:input.messageIds,mark_read:input.read}))
+  };
+}

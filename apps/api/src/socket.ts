@@ -1,10 +1,16 @@
 import { Server } from 'socket.io';
 import type { Server as HttpServer } from 'node:http';
 import type { VerifyToken } from './auth.js';
-import { messageInput, userRoom, type PersistMessage } from './chat.js';
+import { messageInput, userRoom, watchInput, typingInput, receiptInput, type PersistMessage, type ChatActivity } from './chat.js';
 
-export function attachSockets(server: HttpServer, origin: string, verify: VerifyToken, persist: PersistMessage) {
+const presenceRoom=(id:string)=>'presence:'+id;
+const typingKey=(chatId:string,id:string)=>chatId+':'+id;
+const typingLifetime=4000;
+
+export function attachSockets(server: HttpServer, origin: string, verify: VerifyToken, persist: PersistMessage, activity:ChatActivity) {
   const io = new Server(server, { maxHttpBufferSize: 32 * 1024, cors: { origin }, allowRequest: (req, cb) => cb(null, req.headers.origin === origin) });
+  const typingUsers=new Map<string,Set<string>>();
+  const online=(id:string)=>(io.sockets.adapter.rooms.get(userRoom(id))?.size??0)>0;
   io.use(async (socket, next) => {
     try {
       const token = socket.handshake.auth.token;
@@ -17,15 +23,90 @@ export function attachSockets(server: HttpServer, origin: string, verify: Verify
   io.on('connection', (socket) => {
     const userId = String(socket.data.userId);
     const token = String(socket.handshake.auth.token);
-    // Auth was verified above. Expired connections are closed; refreshed clients reconnect.
     let expiration: number;
     try { expiration = Number(JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).exp) * 1000; }
     catch { expiration = NaN; }
     if (!Number.isFinite(expiration) || expiration <= Date.now()) { socket.disconnect(true); return; }
     const timer = setTimeout(() => socket.disconnect(true), Math.min(expiration - Date.now(), 2147483647));
-    socket.once('disconnect', () => clearTimeout(timer));
+    const wasOnline=online(userId);
     void socket.join(userRoom(userId));
+    if(!wasOnline) io.to(presenceRoom(userId)).emit('presence:changed',{userId,online:true});
+    let watching:{chatId:string;peerId:string}|null=null;
+    let watchVersion=0;
+    let lastWatch=0;
+    let watchBusy=false;
+    let typingTimer:ReturnType<typeof setTimeout>|undefined;
+    let lastTyping=0;
+    let lastReceipt=0;
+    let receiptBusy=false;
+    function stopTyping() {
+      clearTimeout(typingTimer);typingTimer=undefined;
+      if(!watching) return;
+      const key=typingKey(watching.chatId,userId);
+      const active=typingUsers.get(key);
+      if(!active?.delete(socket.id)) return;
+      if(!active.size) {
+        typingUsers.delete(key);
+        io.to(userRoom(watching.peerId)).emit('typing:changed',{chatId:watching.chatId,userId,active:false});
+      }
+    }
+    function clearWatch() {
+      stopTyping();
+      if(watching) void socket.leave(presenceRoom(watching.peerId));
+      watching=null;
+      lastTyping=0;
+    }
+    socket.once('disconnect', () => {
+      clearTimeout(timer);watchVersion++;clearWatch();
+      if(!online(userId)) io.to(presenceRoom(userId)).emit('presence:changed',{userId,online:false});
+    });
     socket.emit('system:ready', { connected: true });
+    socket.on('chat:watch',async(raw:unknown,ack:unknown)=>{
+      if(typeof ack!=='function') return;
+      const input=watchInput.safeParse(raw);
+      if(!input.success) {ack({ok:false});return;}
+      if(input.data.chatId===null) {watchVersion++;clearWatch();ack({ok:true});return;}
+      if(watchBusy || Date.now()-lastWatch<200) {ack({ok:false,retry:true});return;}
+      lastWatch=Date.now();watchBusy=true;
+      const version=++watchVersion;
+      clearWatch();
+      try {
+        const peerId=await activity.peer(token,input.data.chatId);
+        if(!socket.connected || version!==watchVersion || Date.now()>=expiration) {ack({ok:false,retry:true});return;}
+        watching={chatId:input.data.chatId,peerId};
+        void socket.join(presenceRoom(peerId));
+        ack({ok:true,peerId,online:online(peerId),typing:(typingUsers.get(typingKey(input.data.chatId,peerId))?.size??0)>0});
+      } catch {ack({ok:false});}
+      finally {watchBusy=false;}
+    });
+    socket.on('typing:set',(raw:unknown)=>{
+      const input=typingInput.safeParse(raw);
+      if(!input.success || !watching || input.data.chatId!==watching.chatId || Date.now()>=expiration) return;
+      if(!input.data.active) {stopTyping();return;}
+      if(Date.now()-lastTyping<600) return;
+      lastTyping=Date.now();
+      const key=typingKey(watching.chatId,userId);
+      const active=typingUsers.get(key)??new Set<string>();
+      active.add(socket.id);typingUsers.set(key,active);
+      // Repeated signals renew the recipient's fallback timer.
+      io.to(userRoom(watching.peerId)).emit('typing:changed',{chatId:watching.chatId,userId,active:true});
+      clearTimeout(typingTimer);typingTimer=setTimeout(stopTyping,typingLifetime);
+    });
+    socket.on('messages:receipt',async(raw:unknown,ack:unknown)=>{
+      if(typeof ack!=='function') return;
+      const input=receiptInput.safeParse(raw);
+      if(!input.success) {ack({ok:false});return;}
+      if(receiptBusy || Date.now()-lastReceipt<100) {ack({ok:false,retry:true});return;}
+      receiptBusy=true;lastReceipt=Date.now();
+      try {
+        if(Date.now()>=expiration) {ack({ok:false});return;}
+        const result=await activity.receipt(token,input.data);
+        if(result.changed_ids.length)
+          io.to(userRoom(userId)).to(userRoom(result.peer_id)).emit('receipts:changed',{chatId:input.data.chatId,messageIds:result.changed_ids});
+        ack({ok:true});
+      } catch {ack({ok:false});}
+      finally {receiptBusy=false;}
+    });
     let inFlight = false;
     socket.on('message:send', async (raw: unknown, ack: unknown) => {
       if (typeof ack !== 'function') return;
@@ -37,10 +118,9 @@ export function attachSockets(server: HttpServer, origin: string, verify: Verify
         const identity = await verify(token);
         if (!identity || identity.id !== userId || Date.now() >= expiration) { ack({ok: false, error: 'Session expired'}); socket.disconnect(true); return; }
         const result = await persist(token, input.data);
-        // Never trust a client-supplied sender or recipient. The RLS-protected
-        // database function identifies the two members and commits before ack.
         if (result.message.sender_id !== userId || result.message.conversation_id !== input.data.chatId || result.message.client_id !== input.data.requestId) throw new Error('Unexpected database response');
         io.to(userRoom(userId)).to(userRoom(result.peer_id)).emit('chat:changed');
+        io.to(userRoom(result.peer_id)).emit('message:incoming',{chatId:input.data.chatId,messageIds:[result.message.id]});
         ack({ok: true, id: result.message.id});
       } catch { ack({ok: false, error: 'Unable to send. Retry the same message.'}); }
       finally { inFlight = false; }
