@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { io as connect, type Socket } from 'socket.io-client';
 import { attachSockets } from './socket.js';
-import { messageInput, receiptInput, typingInput, type PersistMessage, type ChatActivity } from './chat.js';
+import { messageInput, receiptInput, typingInput, type PersistMessage, type ChatActivity, type GroupActivity } from './chat.js';
 
 const a='00000000-0000-4000-8000-000000000001';
 const b='00000000-0000-4000-8000-000000000002';
@@ -38,7 +38,7 @@ test('authenticated sockets notify only conversation participants after persiste
     return {peer_id:b,message:{id:messageId,conversation_id:input.chatId,sender_id:sender,client_id:input.requestId,body:input.body,created_at:new Date().toISOString()}};
   };
   const activity:ChatActivity={peer:async()=>{throw new Error('not used');},receipt:async()=>{throw new Error('not used');}};
-  const io=attachSockets(server,origin,async t=>tokens.has(t)?{id:tokens.get(t)!}:null,persist,activity);
+  const io=attachSockets(server,origin,async t=>tokens.has(t)?{id:tokens.get(t)!}:null,persist,activity,undefined,async()=>({allowed:true,retryAfterSeconds:60}));
   const sockets:Socket[]=[];
   try {
     await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -143,4 +143,58 @@ test('presence is member-scoped and multi-tab aware, typing expires, and receipt
     sockets.forEach(socket=>socket.disconnect());
     await new Promise<void>(resolve=>io.close(()=>resolve()));
   }
+});
+
+test('group creation, send and receipt fanout are membership scoped; rate rejection prevents persistence', {timeout:15000},async()=>{
+  const server=createServer();
+  const d='00000000-0000-4000-8000-000000000007';
+  const tokens=new Map([a,b,c,d].map(id=>[token(id),id]));
+  const byUser=(id:string)=>Array.from(tokens.entries()).find(([,user])=>user===id)![0];
+  const memberIds=[a,b,c];
+  const member=(t:string,id:string)=>{const user=tokens.get(t);if(id!==chatId||!user||!memberIds.includes(user))throw new Error('Not a member');return user;};
+  let writes=0;let rateDenied=false;let rateUnavailable=false;
+  const group:GroupActivity={
+    create:async(t,input)=>{assert.equal(tokens.get(t),a);assert.deepEqual(input.invitees,[b,c]);return {group_id:chatId,member_ids:memberIds};},
+    send:async(t,input)=>{const user=member(t,input.chatId);writes++;return {member_ids:memberIds,message:{id:messageId,group_id:chatId,sender_id:user,client_id:input.requestId,body:input.body,created_at:new Date().toISOString()}};},
+    receipt:async(t,input)=>{member(t,input.chatId);return {member_ids:memberIds,changed_ids:input.messageIds};}
+  };
+  const activity:ChatActivity={peer:async()=>{throw new Error('not used');},receipt:async()=>{throw new Error('not used');}};
+  const io=attachSockets(server,origin,async t=>tokens.has(t)?{id:tokens.get(t)!}:null,async()=>{throw new Error('not used');},activity,group,async()=>{
+    if(rateUnavailable)throw new Error('unavailable');
+    return {allowed:!rateDenied,retryAfterSeconds:30};
+  });
+  const sockets:Socket[]=[];
+  try{
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const address=server.address();assert.ok(address&&typeof address!=='string');
+    const join=async(id:string)=>{
+      const socket=connect('http://127.0.0.1:'+address.port,{transports:['websocket'],auth:{token:byUser(id)},extraHeaders:{Origin:origin},reconnection:false,forceNew:true,autoConnect:false});
+      sockets.push(socket);const ready=new Promise<void>((resolve,reject)=>{socket.once('system:ready',()=>resolve());socket.once('connect_error',reject);});socket.connect();await ready;return socket;
+    };
+    const [alice,bob,charlie,outsider]=await Promise.all([join(a),join(b),join(c),join(d)]);
+    const changed=[0,0,0,0],incoming=[0,0,0,0],receipts=[0,0,0,0];
+    [alice,bob,charlie,outsider].forEach((socket,i)=>{
+      socket.on('chat:changed',()=>changed[i]++);
+      socket.on('message:incoming',(event:{kind:string;chatId:string})=>{assert.equal(event.kind,'group');assert.equal(event.chatId,chatId);incoming[i]++;});
+      socket.on('receipts:changed',()=>receipts[i]++);
+    });
+    assert.deepEqual(await alice.timeout(2000).emitWithAck('group:create',{name:'Team',invitees:[b,c]}),{ok:true,id:chatId});
+    for(let i=0;i<100&&changed[2]===0;i++)await delay(10);
+    assert.deepEqual(changed,[1,1,1,0]);
+    const payload={kind:'group',chatId,requestId,body:'group hello'};
+    rateDenied=true;
+    const blocked=await alice.timeout(2000).emitWithAck('message:send',payload);assert.equal(blocked.ok,false);assert.equal(blocked.retryAfterSeconds,30);assert.equal(writes,0);
+    rateDenied=false;rateUnavailable=true;
+    assert.equal((await alice.timeout(2000).emitWithAck('message:send',payload)).ok,false);assert.equal(writes,0);
+    rateUnavailable=false;
+    assert.equal((await outsider.timeout(2000).emitWithAck('message:send',payload)).ok,false);
+    assert.equal(writes,0);
+    assert.deepEqual(await alice.timeout(2000).emitWithAck('message:send',payload),{ok:true,id:messageId});
+    for(let i=0;i<100&&incoming[2]===0;i++)await delay(10);
+    assert.equal(writes,1);assert.deepEqual(changed,[2,2,2,0]);assert.deepEqual(incoming,[0,1,1,0]);
+    assert.equal((await outsider.timeout(2000).emitWithAck('messages:receipt',{kind:'group',chatId,messageIds:[messageId],read:true})).ok,false);
+    assert.equal((await bob.timeout(2000).emitWithAck('messages:receipt',{kind:'group',chatId,messageIds:[messageId],read:true})).ok,true);
+    for(let i=0;i<100&&receipts[2]===0;i++)await delay(10);
+    assert.deepEqual(receipts,[1,1,1,0]);
+  }finally{sockets.forEach(socket=>socket.disconnect());await new Promise<void>(resolve=>io.close(()=>resolve()));}
 });

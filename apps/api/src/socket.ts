@@ -1,13 +1,15 @@
 import { Server } from 'socket.io';
 import type { Server as HttpServer } from 'node:http';
 import type { VerifyToken } from './auth.js';
-import { messageInput, userRoom, watchInput, typingInput, receiptInput, type PersistMessage, type ChatActivity } from './chat.js';
+import { messageInput, userRoom, watchInput, typingInput, receiptInput, groupCreateInput, type PersistMessage, type ChatActivity, type GroupActivity } from './chat.js';
+
+import type { RateLimit,RateOperation } from './rate-limit.js';
 
 const presenceRoom=(id:string)=>'presence:'+id;
 const typingKey=(chatId:string,id:string)=>chatId+':'+id;
 const typingLifetime=4000;
 
-export function attachSockets(server: HttpServer, origin: string, verify: VerifyToken, persist: PersistMessage, activity:ChatActivity) {
+export function attachSockets(server: HttpServer, origin: string, verify: VerifyToken, persist: PersistMessage, activity:ChatActivity,group?:GroupActivity,rateLimit?:RateLimit) {
   const io = new Server(server, { maxHttpBufferSize: 32 * 1024, cors: { origin }, allowRequest: (req, cb) => cb(null, req.headers.origin === origin) });
   const typingUsers=new Map<string,Set<string>>();
   const online=(id:string)=>(io.sockets.adapter.rooms.get(userRoom(id))?.size??0)>0;
@@ -100,12 +102,44 @@ export function attachSockets(server: HttpServer, origin: string, verify: Verify
       receiptBusy=true;lastReceipt=Date.now();
       try {
         if(Date.now()>=expiration) {ack({ok:false});return;}
-        const result=await activity.receipt(token,input.data);
-        if(result.changed_ids.length)
-          io.to(userRoom(userId)).to(userRoom(result.peer_id)).emit('receipts:changed',{chatId:input.data.chatId,messageIds:result.changed_ids});
+        if(input.data.kind==='group'){
+          if(!group)throw new Error('Group unavailable');
+          const result=await group.receipt(token,input.data);
+          if(!result.member_ids.includes(userId))throw new Error('Unexpected membership');
+          if(result.changed_ids.length)io.to(result.member_ids.map(userRoom)).emit('receipts:changed',{kind:'group',chatId:input.data.chatId,messageIds:result.changed_ids});
+        }else{
+          const result=await activity.receipt(token,input.data);
+          if(result.changed_ids.length)io.to(userRoom(userId)).to(userRoom(result.peer_id)).emit('receipts:changed',{chatId:input.data.chatId,messageIds:result.changed_ids});
+        }
         ack({ok:true});
       } catch {ack({ok:false});}
       finally {receiptBusy=false;}
+    });
+    async function permit(operation:RateOperation,ack:(value:object)=>void) {
+      try{
+        if(!rateLimit)throw new Error('Rate limiter unavailable');
+        const result=await rateLimit(userId,operation);
+        if(!result.allowed){ack({ok:false,error:'Rate limit reached. Retry in '+result.retryAfterSeconds+'s.',retryAfterSeconds:result.retryAfterSeconds});return false;}
+        return true;
+      }catch{ack({ok:false,error:'Send protection temporarily unavailable. Try again later.'});return false;}
+    }
+    let creating=false;
+    socket.on('group:create',async(raw:unknown,ack:unknown)=>{
+      if(typeof ack!=='function')return;
+      const input=groupCreateInput.safeParse(raw);
+      if(!input.success||input.data.invitees.includes(userId)||!group){ack({ok:false,error:'Select two to nine other members and a group name.'});return;}
+      if(creating){ack({ok:false,error:'Group creation in progress.'});return;}
+      creating=true;
+      try{
+        const identity=await verify(token);
+        if(!identity||identity.id!==userId||Date.now()>=expiration){ack({ok:false,error:'Session expired'});socket.disconnect(true);return;}
+        if(!await permit('create-group',ack))return;
+        const result=await group.create(token,input.data);
+        if(!result.member_ids.includes(userId))throw new Error('Unexpected group response');
+        io.to(result.member_ids.map(userRoom)).emit('chat:changed');
+        ack({ok:true,id:result.group_id});
+      }catch{ack({ok:false,error:'Unable to create group. Refresh chats before retrying.'});}
+      finally{creating=false;}
     });
     let inFlight = false;
     socket.on('message:send', async (raw: unknown, ack: unknown) => {
@@ -117,6 +151,16 @@ export function attachSockets(server: HttpServer, origin: string, verify: Verify
       try {
         const identity = await verify(token);
         if (!identity || identity.id !== userId || Date.now() >= expiration) { ack({ok: false, error: 'Session expired'}); socket.disconnect(true); return; }
+        if(!await permit('send',ack))return;
+        if(input.data.kind==='group'){
+          if(!group)throw new Error('Group unavailable');
+          const result=await group.send(token,input.data);
+          if(result.message.sender_id!==userId||result.message.group_id!==input.data.chatId||result.message.client_id!==input.data.requestId||!result.member_ids.includes(userId))throw new Error('Unexpected group response');
+          io.to(result.member_ids.map(userRoom)).emit('chat:changed');
+          const recipients=result.member_ids.filter(id=>id!==userId);
+          if(recipients.length)io.to(recipients.map(userRoom)).emit('message:incoming',{kind:'group',chatId:input.data.chatId,messageIds:[result.message.id]});
+          ack({ok:true,id:result.message.id});return;
+        }
         const result = await persist(token, input.data);
         if (result.message.sender_id !== userId || result.message.conversation_id !== input.data.chatId || result.message.client_id !== input.data.requestId) throw new Error('Unexpected database response');
         io.to(userRoom(userId)).to(userRoom(result.peer_id)).emit('chat:changed');
