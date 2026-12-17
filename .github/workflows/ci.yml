@@ -17,3 +17,28 @@ jobs:
           node-version: '22'
       - run: npm install --no-audit --no-fund
       - run: npm run check
+  database:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply migrations and test access policies
+        env:
+          DB_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec -i "$DB_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -d postgres < supabase/tests/bootstrap.sql
+          for migration in supabase/migrations/*.sql; do
+            docker exec -i "$DB_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -d postgres < "$migration"
+          done
+          docker exec -i "$DB_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -d postgres < supabase/tests/private_messages.sql
