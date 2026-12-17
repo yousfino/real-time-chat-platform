@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { createApp } from './app.js';
 import { createVerifier } from './auth.js';
-import { createPersistence } from './chat.js';
+import { createPersistence, createActivity } from './chat.js';
 import { attachSockets } from './socket.js';
 const port = Number(process.env.PORT || 3000);
 const frontendOrigin = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
@@ -9,7 +9,7 @@ const url = process.env.SUPABASE_URL || '';
 const key = process.env.SUPABASE_PUBLISHABLE_KEY || '';
 const verify = createVerifier(url, key);
 const server = createServer(createApp(frontendOrigin, verify));
-const io = attachSockets(server, frontendOrigin, verify, createPersistence(url, key));
+const io = attachSockets(server, frontendOrigin, verify, createPersistence(url, key), createActivity(url,key));
 server.listen(port, '0.0.0.0', () => console.info('Chat API listening on port ' + port));
 process.on('SIGTERM', () => io.close());
 process.on('SIGINT', () => io.close());

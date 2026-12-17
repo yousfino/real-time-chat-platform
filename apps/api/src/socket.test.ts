@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { io as connect, type Socket } from 'socket.io-client';
 import { attachSockets } from './socket.js';
-import { messageInput, type PersistMessage } from './chat.js';
+import { messageInput, receiptInput, typingInput, type PersistMessage, type ChatActivity } from './chat.js';
 
 const a='00000000-0000-4000-8000-000000000001';
 const b='00000000-0000-4000-8000-000000000002';
@@ -37,7 +37,8 @@ test('authenticated sockets notify only conversation participants after persiste
     await gate;
     return {peer_id:b,message:{id:messageId,conversation_id:input.chatId,sender_id:sender,client_id:input.requestId,body:input.body,created_at:new Date().toISOString()}};
   };
-  const io=attachSockets(server,origin,async t=>tokens.has(t)?{id:tokens.get(t)!}:null,persist);
+  const activity:ChatActivity={peer:async()=>{throw new Error('not used');},receipt:async()=>{throw new Error('not used');}};
+  const io=attachSockets(server,origin,async t=>tokens.has(t)?{id:tokens.get(t)!}:null,persist,activity);
   const sockets:Socket[]=[];
   try {
     await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -75,6 +76,71 @@ test('authenticated sockets notify only conversation participants after persiste
     assert.deepEqual(notices,[1,1,0]);
   } finally {
     release();sockets.forEach(socket=>socket.disconnect());
+    await new Promise<void>(resolve=>io.close(()=>resolve()));
+  }
+});
+
+test('activity validation rejects spoofed identities and oversized receipt batches',()=>{
+  assert.equal(typingInput.safeParse({chatId,active:true,peerId:b}).success,false);
+  assert.equal(receiptInput.safeParse({chatId,messageIds:[messageId],read:true,sender_id:a}).success,false);
+  assert.equal(receiptInput.safeParse({chatId,messageIds:Array(51).fill(messageId),read:false}).success,false);
+});
+
+test('presence is member-scoped and multi-tab aware, typing expires, and receipts notify only members', {timeout:20000},async()=>{
+  const server=createServer();
+  const tokens=new Map([a,b,c].map(id=>[token(id),id]));
+  const byUser=(id:string)=>Array.from(tokens.entries()).find(([,user])=>user===id)![0];
+  const peer=async(t:string,id:string)=>{
+    const user=tokens.get(t);
+    if(id!==chatId || (user!==a&&user!==b))throw new Error('Not a member');
+    return user===a?b:a;
+  };
+  const activity:ChatActivity={peer,receipt:async(t,input)=>{
+    const other=await peer(t,input.chatId);
+    return {peer_id:other,changed_ids:tokens.get(t)===b?input.messageIds:[]};
+  }};
+  const io=attachSockets(server,origin,async t=>tokens.has(t)?{id:tokens.get(t)!}:null,async()=>{throw new Error('not used');},activity);
+  const sockets:Socket[]=[];
+  try {
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const address=server.address();assert.ok(address&&typeof address!=='string');
+    const join=async(id:string)=>{
+      const socket=connect('http://127.0.0.1:'+address.port,{transports:['websocket'],auth:{token:byUser(id)},extraHeaders:{Origin:origin},reconnection:false,forceNew:true,autoConnect:false});
+      sockets.push(socket);
+      const ready=new Promise<void>((resolve,reject)=>{socket.once('system:ready',()=>resolve());socket.once('connect_error',reject);});
+      socket.connect();await ready;return socket;
+    };
+    const alice=await join(a);const charlie=await join(c);
+    const outsider:string[]=[];
+    for(const event of ['presence:changed','typing:changed','receipts:changed'])charlie.on(event,()=>outsider.push(event));
+    assert.equal((await charlie.timeout(2000).emitWithAck('chat:watch',{chatId})).ok,false);
+    assert.deepEqual(await alice.timeout(2000).emitWithAck('chat:watch',{chatId}),{ok:true,peerId:b,online:false,typing:false});
+    const presence:boolean[]=[];
+    alice.on('presence:changed',(event:{userId:string;online:boolean})=>{assert.equal(event.userId,b);presence.push(event.online);});
+    const bob=await join(b);const bobTab=await join(b);
+    for(let i=0;i<100&&!presence.length;i++)await delay(10);
+    assert.deepEqual(presence,[true]);
+    bobTab.disconnect();await delay(150);assert.deepEqual(presence,[true]);
+    assert.equal((await bob.timeout(2000).emitWithAck('chat:watch',{chatId})).ok,true);
+    const typing:boolean[]=[];
+    alice.on('typing:changed',(event:{chatId:string;userId:string;active:boolean})=>{assert.equal(event.chatId,chatId);assert.equal(event.userId,b);typing.push(event.active);});
+    charlie.emit('typing:set',{chatId,active:true});
+    bob.emit('typing:set',{chatId,active:true});
+    for(let i=0;i<100&&!typing.length;i++)await delay(10);
+    assert.deepEqual(typing,[true]);
+    for(let i=0;i<100&&typing.length<2;i++)await delay(50);
+    assert.deepEqual(typing,[true,false]);
+    const receipts:string[][]=[];
+    alice.on('receipts:changed',(event:{chatId:string;messageIds:string[]})=>{assert.equal(event.chatId,chatId);receipts.push(event.messageIds);});
+    assert.equal((await charlie.timeout(2000).emitWithAck('messages:receipt',{chatId,messageIds:[messageId],read:true})).ok,false);
+    assert.equal((await bob.timeout(2000).emitWithAck('messages:receipt',{chatId,messageIds:[messageId],read:true})).ok,true);
+    for(let i=0;i<100&&!receipts.length;i++)await delay(10);
+    assert.deepEqual(receipts,[[messageId]]);
+    bob.disconnect();
+    for(let i=0;i<100&&presence.length<2;i++)await delay(10);
+    assert.deepEqual(presence,[true,false]);assert.deepEqual(outsider,[]);
+  }finally{
+    sockets.forEach(socket=>socket.disconnect());
     await new Promise<void>(resolve=>io.close(()=>resolve()));
   }
 });

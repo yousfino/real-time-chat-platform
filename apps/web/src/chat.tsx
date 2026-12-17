@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { SupabaseClient, Session } from '@supabase/supabase-js';
 import { io, type Socket } from 'socket.io-client';
+import { queueReceipt, syncInbox } from './activity';
 
 type Peer = {id: string; display_name: string};
 type ConversationInfo = {id: string; peer_id: string; display_name: string};
-type Message = {id: string; sender_id: string; body: string; created_at: string};
+type Message = {id: string; sender_id: string; body: string; created_at: string; delivered_at:string|null; read_at:string|null};
+const messageColumns='id,sender_id,body,created_at,delivered_at,read_at';
 const pageSize = 50;
 const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
 function mergeMessages(first: Message[], second: Message[]) {
-  return Array.from(new Map([...first, ...second].map(m => [m.id, m])).values()).sort((a,b) =>
-    a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+  const rows=new Map(first.map(m=>[m.id,m]));
+  for(const row of second) {
+    const previous=rows.get(row.id);
+    rows.set(row.id,{...row,delivered_at:row.delivered_at??previous?.delivered_at??null,read_at:row.read_at??previous?.read_at??null});
+  }
+  return Array.from(rows.values()).sort((a,b)=>a.created_at.localeCompare(b.created_at)||a.id.localeCompare(b.id));
 }
 function Conversation({client, chat, userId, socket, connected, revision}: {
   client: SupabaseClient; chat: ConversationInfo; userId: string;
@@ -23,18 +29,97 @@ function Conversation({client, chat, userId, socket, connected, revision}: {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState('');
+  const [peerOnline,setPeerOnline]=useState<boolean|null>(null);
+  const [peerTyping,setPeerTyping]=useState(false);
+  const [focused,setFocused]=useState(()=>document.visibilityState==='visible'&&document.hasFocus());
+  const typingSent=useRef(0);
+  const typingIdle=useRef<ReturnType<typeof setTimeout>>();
+  const receiptPending=useRef(new Set<string>());
   const initial = useRef(true);
   const pending = useRef<{body: string; id: string} | null>(null);
   const tail = useRef<HTMLDivElement>(null);
   const shouldScroll = useRef(true);
   const history = useCallback(async (before?: Message) => {
-    let query = client.from('messages').select('id,sender_id,body,created_at').eq('conversation_id', chat.id)
+    let query = client.from('messages').select(messageColumns).eq('conversation_id', chat.id)
       .order('created_at',{ascending:false}).order('id',{ascending:false}).limit(pageSize);
     if (before) query = query.or('created_at.lt.' + before.created_at + ',and(created_at.eq.' + before.created_at + ',id.lt.' + before.id + ')');
     const {data,error} = await query;
     if (error) throw error;
     return (data ?? []) as Message[];
   }, [client, chat.id]);
+  // Listen only while this conversation is mounted. The watch itself is
+  // authorized by the server against the current user's database membership.
+  useEffect(()=>{
+    setPeerOnline(null);setPeerTyping(false);
+    if(!socket||!connected)return;
+    let active=true;
+    let peerTimer:ReturnType<typeof setTimeout>|undefined;
+    let retryTimer:ReturnType<typeof setTimeout>|undefined;
+    function typing(value:boolean) {
+      clearTimeout(peerTimer);setPeerTyping(value);
+      if(value)peerTimer=setTimeout(()=>setPeerTyping(false),5000);
+    }
+    const presence=(event:{userId:string;online:boolean})=>{
+      if(event.userId===chat.peer_id){
+        setPeerOnline(event.online);if(!event.online)typing(false);
+      }
+    };
+    const onTyping=(event:{chatId:string;userId:string;active:boolean})=>{
+      if(event.chatId===chat.id&&event.userId===chat.peer_id)typing(event.active);
+    };
+    const receipts=(event:{chatId:string;messageIds:string[]})=>{
+      if(event.chatId!==chat.id||!event.messageIds.length)return;
+      void client.from('messages').select(messageColumns).eq('conversation_id',chat.id).in('id',event.messageIds)
+        .then(({data,error})=>{
+          if(active&&!error&&data) setMessages(previous=>{
+            const loaded=new Set(previous.map(m=>m.id));
+            return mergeMessages(previous,(data as Message[]).filter(m=>loaded.has(m.id)));
+          });
+        });
+    };
+    socket.on('presence:changed',presence);socket.on('typing:changed',onTyping);socket.on('receipts:changed',receipts);
+    const watch=(attempt:number)=>{
+      if(!active||!socket.connected)return;
+      socket.timeout(12000).emit('chat:watch',{chatId:chat.id},(err:Error|null,ack?:{ok:boolean;retry?:boolean;peerId?:string;online?:boolean;typing?:boolean})=>{
+        if(!active)return;
+        if(!err&&ack?.ok&&ack.peerId===chat.peer_id) {
+          setPeerOnline(Boolean(ack.online));typing(Boolean(ack.typing));
+        } else if(attempt<3&&(err||ack?.retry))retryTimer=setTimeout(()=>watch(attempt+1),350);
+      });
+    };
+    watch(0);
+    return ()=>{
+      active=false;clearTimeout(peerTimer);clearTimeout(retryTimer);clearTimeout(typingIdle.current);typingSent.current=0;
+      if(socket.connected) {
+        socket.emit('typing:set',{chatId:chat.id,active:false});
+        socket.emit('chat:watch',{chatId:null},()=>{});
+      }
+      socket.off('presence:changed',presence);socket.off('typing:changed',onTyping);socket.off('receipts:changed',receipts);
+    };
+  },[socket,connected,chat.id,chat.peer_id,client]);
+  useEffect(()=>{
+    const update=()=>setFocused(document.visibilityState==='visible'&&document.hasFocus());
+    document.addEventListener('visibilitychange',update);window.addEventListener('focus',update);window.addEventListener('blur',update);
+    return ()=>{document.removeEventListener('visibilitychange',update);window.removeEventListener('focus',update);window.removeEventListener('blur',update);};
+  },[]);
+  useEffect(()=>{
+    if(!focused||!socket||!connected)return;
+    const ids=messages.filter(m=>m.sender_id!==userId&&!m.read_at&&!receiptPending.current.has(m.id)).map(m=>m.id);
+    if(!ids.length)return;
+    const pending=receiptPending.current;
+    ids.forEach(id=>pending.add(id));
+    void (async()=>{
+      try {
+        for(let offset=0;offset<ids.length;offset+=50) {
+          if(!socket.connected||document.visibilityState!=='visible'||!document.hasFocus())break;
+          const batch=ids.slice(offset,offset+50);
+          if(!await queueReceipt(socket,{chatId:chat.id,messageIds:batch,read:true}))break;
+          const {data,error}=await client.from('messages').select(messageColumns).eq('conversation_id',chat.id).in('id',batch);
+          if(!error&&data)setMessages(previous=>mergeMessages(previous,data as Message[]));
+        }
+      } finally {ids.forEach(id=>pending.delete(id));}
+    })().catch(()=>{});
+  },[messages,focused,socket,connected,chat.id,userId,client,revision]);
   useEffect(() => {
     let current = true;
     void history().then(rows => {
@@ -60,13 +145,26 @@ function Conversation({client, chat, userId, socket, connected, revision}: {
     } catch { setNotice('Unable to load older messages.'); }
     finally { setLoadingOlder(false); }
   }
+  function stopTyping(){
+    clearTimeout(typingIdle.current);typingSent.current=0;
+    if(socket?.connected)socket.emit('typing:set',{chatId:chat.id,active:false});
+  }
+  function changeDraft(value:string){
+    setDraft(value);
+    if(!socket?.connected)return;
+    if(!value.trim()){stopTyping();return;}
+    if(Date.now()-typingSent.current>=900) {
+      socket.emit('typing:set',{chatId:chat.id,active:true});typingSent.current=Date.now();
+    }
+    clearTimeout(typingIdle.current);typingIdle.current=setTimeout(stopTyping,1500);
+  }
   function send(e: FormEvent) {
     e.preventDefault();
     const body = draft.trim();
     if (!socket || !connected || !body || sending) return;
     if (!pending.current || pending.current.body !== body) pending.current = {body, id: crypto.randomUUID()};
     const requestId = pending.current.id;
-    setSending(true); setNotice('');
+    stopTyping();setSending(true); setNotice('');
     socket.timeout(25000).emit('message:send', {chatId:chat.id,requestId,body}, (err: Error | null, ack?: {ok:boolean; error?:string}) => {
       setSending(false);
       if (err || !ack?.ok) { setNotice(ack?.error ?? 'No acknowledgement. Retry to avoid duplicates.'); return; }
@@ -78,14 +176,15 @@ function Conversation({client, chat, userId, socket, connected, revision}: {
     });
   }
   return <section className="conversation" aria-label={'Conversation with ' + chat.display_name}>
-    <header className="conversation-header"><div className="avatar">{chat.display_name.slice(0,1).toUpperCase()}</div><div><h2>{chat.display_name}</h2><p>Private conversation</p></div></header>
+    <header className="conversation-header"><div className="avatar">{chat.display_name.slice(0,1).toUpperCase()}</div><div><h2>{chat.display_name}</h2><p className={peerOnline?'peer-online':''}>{!connected||peerOnline===null?'Status unavailable':peerOnline?'Online':'Offline'}</p></div></header>
     <div className="history" aria-label="Message history">
       {more && <button className="subtle" disabled={loadingOlder} onClick={()=>void older()}>{loadingOlder?'Loading…':'Load older messages'}</button>}
-      {loading ? <p>Loading history…</p> : messages.length === 0 ? <p className="empty">Start the conversation with a message.</p> : messages.map(message=><div key={message.id} className={'message ' + (message.sender_id===userId?'mine':'theirs')}><div>{message.body}</div><time dateTime={message.created_at}>{new Date(message.created_at).toLocaleString([], {dateStyle:'short',timeStyle:'short'})}</time></div>)}
+      {loading ? <p>Loading history…</p> : messages.length === 0 ? <p className="empty">Start the conversation with a message.</p> : messages.map(message=><div key={message.id} className={'message ' + (message.sender_id===userId?'mine':'theirs')}><div>{message.body}</div><div className="message-meta"><time dateTime={message.created_at}>{new Date(message.created_at).toLocaleString([], {dateStyle:'short',timeStyle:'short'})}</time>{message.sender_id===userId&&<span className={message.read_at?'receipt read':'receipt'}>{message.read_at?'✓✓ Read':message.delivered_at?'✓✓ Delivered':'✓ Sent'}</span>}</div></div>)}
       <div ref={tail}/>
     </div>
+    <div className="typing-indicator" role="status">{peerTyping?chat.display_name+' is typing…':''}</div>
     <form className="composer" onSubmit={send}>
-      <label><span className="sr-only">Message</span><input placeholder={connected?'Write a message…':'Waiting for connection…'} value={draft} onChange={e=>setDraft(e.target.value)} maxLength={4000} disabled={sending} /></label>
+      <label><span className="sr-only">Message</span><input placeholder={connected?'Write a message…':'Waiting for connection…'} value={draft} onChange={e=>changeDraft(e.target.value)} maxLength={4000} disabled={sending} /></label>
       <button disabled={!connected || sending || !draft.trim()}>{sending?'Sending…':'Send'}</button>
     </form>
     {notice && <p className="chat-notice" role="status">{notice}</p>}
@@ -111,13 +210,15 @@ export function Chat({client, session}: {client: SupabaseClient;session:Session}
     setSocket(next);
     next.on('connect', () => {
       setConnected(true);setRevision(x=>x+1);
+      void syncInbox(client,next,session.user.id);
       void fetch(apiUrl+'/api/me',{headers:{Authorization:'Bearer '+token},signal:abort.signal}).then(r=>setVerified(r.ok)).catch(()=>{});
     });
     next.on('disconnect',()=>{setConnected(false);setVerified(false);});
     next.on('connect_error',()=>setConnected(false));
     next.on('chat:changed',()=>setRevision(x=>x+1));
+    next.on('message:incoming',(event:{chatId:string;messageIds:string[]})=>{void queueReceipt(next,{chatId:event.chatId,messageIds:event.messageIds,read:false});});
     return () => {abort.abort();next.removeAllListeners();next.disconnect();};
-  }, [token]);
+  }, [token,client,session.user.id]);
   useEffect(()=>{
     let active = true;
     void client.rpc('list_direct_chats').then(({data,error})=>{
@@ -152,7 +253,7 @@ export function Chat({client, session}: {client: SupabaseClient;session:Session}
   }
   const chat=conversations.find(c=>c.id===selected);
   return <div className="chat-workspace">
-    <div className="chat-toolbar"><div className="status"><span className={connected?'dot active':'dot'}/>{connected?'Live WebSocket connected':'Connecting to the chat API…'}</div><span>{verified?'Backend identity verified':'Identity verification pending'}</span><button className="subtle" onClick={()=>setRevision(x=>x+1)}>Refresh</button></div>
+    <div className="chat-toolbar"><div className="status"><span className={connected?'dot active':'dot'}/>{connected?'Live WebSocket connected':'Connecting to the chat API…'}</div><span>{verified?'Backend identity verified':'Identity verification pending'}</span><button className="subtle" onClick={()=>{setRevision(x=>x+1);if(socket?.connected)void syncInbox(client,socket,session.user.id);}}>Refresh</button></div>
     <div className="chat-columns">
       <aside className="chat-sidebar">
         <h2>Chats</h2>
